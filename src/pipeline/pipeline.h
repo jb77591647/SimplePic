@@ -58,6 +58,7 @@ struct Params {
 
 struct FileItem {
     std::wstring path;
+    int pdf_page = 1; // PDF 1 基页号（多页 PDF 在 UI 侧拆为每页一个条目；非 PDF 恒为 1）
     int w = 0, h = 0;
     long long bytes = 0;
     ItemState state = ItemState::Waiting;

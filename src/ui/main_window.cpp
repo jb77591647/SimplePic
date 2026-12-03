@@ -76,10 +76,12 @@ static const UINT WM_SP_STITCH_DONE = WM_APP + 2; // lParam=ItemResult*（拼接
 static const UINT WM_SP_PREVIEW_DECODED = WM_APP + 3; // lParam=PreviewDecodeResult*（预览解码完成）
 static const UINT WM_SP_LIVE_EST = WM_APP + 4;        // lParam=LiveEstResult*（智能压缩逐文件实测完成）
 static const UINT WM_SP_THUMB_READY = WM_APP + 5;     // wParam=gen, lParam=ThumbResult*（缩略图异步解码完成）
+static const UINT WM_SP_PDF_PROBE = WM_APP + 6;       // lParam=PdfProbeRes*（多页 PDF 后台逐页尺寸探测完成）
 
 // 缩略图异步解码：后台线程解码 → UI 线程收结果并按（路径，尺寸）缓存。
 // 切换 小/中/大、增删文件不再在 UI 线程同步解码原图（此前卡顿的根因）
 struct ThumbResult { std::wstring path; int sz; Image img; }; // img 已缩放并贴边为 sz×sz
+struct PdfProbeRes { int idx; std::wstring path; int page; int w, h; }; // 多页 PDF 后台逐页尺寸探测
 struct ThumbJob { int gen; std::wstring path; int sz; };
 static std::map<std::wstring, std::map<int, HBITMAP>> g_thumb_cache; // 路径 → 尺寸 → DIB（会话级缓存）
 static std::deque<ThumbJob> g_thumb_jobs;
@@ -179,6 +181,12 @@ static bool is_image_file(const std::wstring& name) {
     for (auto& c : e) c = (wchar_t)towlower(c);
     for (auto* f : kExtFilter) if (e == f) return true;
     return false;
+}
+
+// 缓存/队列键：多页 PDF 每页独立（"路径#pN"，load_image 内部解析按页加载），
+// 其余文件即路径本身。所有按路径索引的缓存（缩略图/预览/实测估算）统一走这里
+static std::wstring item_key(const FileItem& f) {
+    return f.pdf_page > 1 ? f.path + L"#p" + std::to_wstring(f.pdf_page) : f.path;
 }
 
 static int module_index_by_id(int id) {
@@ -859,7 +867,7 @@ static long long est_kb_for(const FileItem& f, const Params& p) {
     }
     case MOD_COMPRESS_LIVE: {
         // 逐文件实测结果优先（每文件独立，互不影响）；未测完时回退用选中图外推
-        auto it = g_est_cache.find(f.path);
+        auto it = g_est_cache.find(item_key(f));
         if (it != g_est_cache.end() && it->second.first == p.live_q && it->second.second > 0)
             return it->second.second;
         if (f.w > 0 && f.h > 0 && g_live_bpp > 0)
@@ -892,38 +900,72 @@ static void update_est_column() {
 // ---------- 文件列表 ----------
 static void add_file_path(const std::wstring& path) {
     if (!is_image_file(path)) { dbg_log(L"add_file skip ext"); return; }
-    for (auto& f : g_files) if (f.path == path) return;
-    FileItem item;
-    item.path = path;
-    probe_image(path, item.w, item.h);
     std::error_code ec;
-    item.bytes = (long long)std::filesystem::file_size(std::filesystem::path(path), ec);
-    g_files.push_back(std::move(item));
+    long long total = (long long)std::filesystem::file_size(std::filesystem::path(path), ec);
+    if (ec) total = 0;
 
-    int idx = (int)g_files.size() - 1;
-    LVITEMW lvi = {};
-    lvi.mask = LVIF_TEXT;
-    lvi.iItem = idx;
-    std::filesystem::path fp(path);
-    std::wstring fname = fp.filename().wstring();
-    lvi.pszText = (LPWSTR)fname.c_str();
-    int ins = ListView_InsertItem(g_list, &lvi);
-    dbg_log((L"add_file inserted idx=" + std::to_wstring(ins) + L" files=" + std::to_wstring(g_files.size())).c_str());
+    // 多页 PDF：拆为每页一个条目（显示 文件名_pN.pdf，处理/输出按页独立）；
+    // 单页 PDF 与普通图片行为不变
+    std::wstring extl;
+    { size_t dot = path.find_last_of(L'.'); extl = dot == std::wstring::npos ? L"" : path.substr(dot + 1); }
+    for (auto& c : extl) c = (wchar_t)towlower(c);
+    int pages = 1;
+    if (extl == L"pdf") pages = sp::pdf_page_count(path);
+    int first_idx = (int)g_files.size();
 
-    wchar_t buf[64];
-    swprintf(buf, 64, L"%d×%d", item.w, item.h);
-    ListView_SetItemText(g_list, idx, 1, buf);
-    fmt_size(item.bytes, buf, 64);
-    ListView_SetItemText(g_list, idx, 2, buf);
-    ListView_SetItemText(g_list, idx, 4, (LPWSTR)L"等待中");
-    ListView_SetItemText(g_list, idx, 5, (LPWSTR)L"-");
-    if (g_view_mode != VM_LIST && g_imglist) {
-        add_thumb_entry(idx); // 缩略图模式：追加缩略图（索引=行号，保持对齐）
-        LVITEMW it = {};
-        it.mask = LVIF_IMAGE;
-        it.iItem = idx;
-        it.iImage = idx;
-        ListView_SetItem(g_list, &it);
+    for (int pg = 1; pg <= pages; ++pg) {
+        bool dup = false;
+        for (auto& f : g_files) if (f.path == path && f.pdf_page == pg) { dup = true; break; }
+        if (dup) continue;
+        FileItem item;
+        item.path = path;
+        item.pdf_page = pg;
+        if (pg == 1) sp::probe_image(path, item.w, item.h, 1); // 第 1 页同步探测；后续页后台探测
+        if (total > 0 && pages > 1)
+            item.bytes = std::max<long long>(1, (total + pages - 1) / pages); // 页均近似（统计合计≈文件体积）
+        else
+            item.bytes = total;
+        g_files.push_back(std::move(item));
+
+        int idx = (int)g_files.size() - 1;
+        LVITEMW lvi = {};
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = idx;
+        std::filesystem::path fp(path);
+        std::wstring fname = fp.filename().wstring();
+        if (pg > 1) { // 文件名插 _pN（与输出命名一致）：扫描件_p2.pdf
+            std::wstring stem = fp.stem().wstring(), ext = fp.extension().wstring();
+            fname = stem + L"_p" + std::to_wstring(pg) + ext;
+        }
+        lvi.pszText = (LPWSTR)fname.c_str();
+        int ins = ListView_InsertItem(g_list, &lvi);
+        dbg_log((L"add_file inserted idx=" + std::to_wstring(ins) + L" files=" + std::to_wstring(g_files.size())).c_str());
+
+        wchar_t buf[64];
+        swprintf(buf, 64, L"%d×%d", item.w, item.h);
+        ListView_SetItemText(g_list, idx, 1, buf);
+        fmt_size(item.bytes, buf, 64);
+        ListView_SetItemText(g_list, idx, 2, buf);
+        ListView_SetItemText(g_list, idx, 4, (LPWSTR)L"等待中");
+        ListView_SetItemText(g_list, idx, 5, (LPWSTR)L"-");
+        if (g_view_mode != VM_LIST && g_imglist) {
+            add_thumb_entry(idx); // 缩略图模式：追加缩略图（索引=行号，保持对齐）
+            LVITEMW it = {};
+            it.mask = LVIF_IMAGE;
+            it.iItem = idx;
+            it.iImage = idx;
+            ListView_SetItem(g_list, &it);
+        }
+    }
+    if (pages > 1) { // 第 2 页起尺寸后台逐页渲染探测（同步探测多页会长时间卡 UI）
+        int base = first_idx;
+        std::thread([path, base, pages]() {
+            for (int pg = 2; pg <= pages; ++pg) {
+                PdfProbeRes* pr = new PdfProbeRes{base + pg - 1, path, pg, 0, 0};
+                sp::probe_image(pr->path, pr->w, pr->h, pg);
+                PostMessageW(g_hwnd, WM_SP_PDF_PROBE, 0, (LPARAM)pr);
+            }
+        }).detach();
     }
     update_est_column();                    // 预计输出列按当前模块实时估算
     InvalidateRect(g_hwnd, nullptr, FALSE); // 刷新统计卡
@@ -1008,7 +1050,7 @@ static void remove_selected_files() {
     bool removed = false;
     for (int i = (int)g_files.size() - 1; i >= 0; --i) {
         if (ListView_GetItemState(g_list, i, LVIS_SELECTED) & LVIS_SELECTED) {
-            g_est_cache.erase(g_files[i].path);
+            g_est_cache.erase(item_key(g_files[i]));
             g_files.erase(g_files.begin() + i);
             ListView_DeleteItem(g_list, i);
             removed = true;
@@ -1111,10 +1153,11 @@ static void start_live_est_all() {
             g_est_q_current = q;
         }
         for (auto& f : g_files) {
-            auto it = g_est_cache.find(f.path);
+            std::wstring key = item_key(f);
+            auto it = g_est_cache.find(key);
             if (it != g_est_cache.end() && it->second.first == q) continue; // 已有当前质量结果
-            if (!g_est_inflight.insert(f.path).second) continue;            // 已排队/解码中
-            add.push_back({f.path, q});
+            if (!g_est_inflight.insert(key).second) continue;               // 已排队/解码中
+            add.push_back({key, q});
         }
         for (auto& r : add) g_est_queue.push_back(r);
     }
@@ -1290,17 +1333,17 @@ static void refresh_preview() {
     const FileItem* f = (sel >= 0 && sel < (int)g_files.size()) ? &g_files[sel] : nullptr;
     // 解码缓存：文件未变则不重新解码（解码是预览链路的最大开销）。
     // 大图走后台线程解码，UI 立即返回（预览卡先显示"解码中…"）
-    if (sel != g_pv.item || !f || g_pv.src_path != f->path) {
+    if (sel != g_pv.item || !f || g_pv.src_path != item_key(*f)) {
         g_pv = PreviewCache{};
         g_pv.item = sel;
         g_pv_decoding = false;
         if (f) {
-            g_pv.src_path = f->path;
+            g_pv.src_path = item_key(*f);
             bool cached_ok = false;
-            if (preview_cache_get(f->path, g_pv.src, cached_ok)) {
+            if (preview_cache_get(g_pv.src_path, g_pv.src, cached_ok)) {
                 g_pv.src_ok = cached_ok; // LRU 命中：零等待
             } else {
-                preview_decode_async(f->path); // 缓存未命中：后台解码
+                preview_decode_async(g_pv.src_path); // 缓存未命中：后台解码
             }
         }
     }
@@ -1541,7 +1584,7 @@ static void load_preview_popup_image(bool orig_only) {
     g_pv_pop_dst_label.clear();
     if (g_pv.item < 0 || g_pv.item >= (int)g_files.size()) return;
     sp::Image full;
-    if (!sp::load_image(g_files[g_pv.item].path, full)) return;
+    if (!sp::load_image(item_key(g_files[g_pv.item]), full)) return;
     const FileItem& f = g_files[g_pv.item];
     {   // 原图标签：实际文件体积 + 原始分辨率
         wchar_t sz[40], dim[32], lab[96];
@@ -1886,10 +1929,10 @@ static HBITMAP thumb_cached(const std::wstring& path, int sz) {
 static void add_thumb_entry(int idx) {
     if (!g_imglist || idx < 0 || idx >= (int)g_files.size()) return;
     int sz = thumb_px_size();
-    HBITMAP hb = thumb_cached(g_files[idx].path, sz);
+    HBITMAP hb = thumb_cached(item_key(g_files[idx]), sz);
     HBITMAP white = nullptr;
     if (!hb) {
-        thumb_request(g_thumb_gen.load(), g_files[idx].path, sz);
+        thumb_request(g_thumb_gen.load(), item_key(g_files[idx]), sz);
         white = dib_from_image(sp::Image(sz, sz));
         hb = white;
     }
@@ -3739,7 +3782,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         long long kb = -1;
         bool found = false;
         for (auto& f : g_files) {
-            if (f.path != r->path || f.w <= 0 || f.h <= 0) continue;
+            if (item_key(f) != r->path || f.w <= 0 || f.h <= 0) continue;
             found = true;
             if (r->ok && r->w720 > 0 && r->h720 > 0) {
                 double bpp = (double)r->bytes720 / ((double)r->w720 * r->h720);
@@ -3755,7 +3798,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         int idx = -1;
         for (int i = 0; i < (int)g_files.size(); ++i)
-            if (g_files[i].path == r->path) { idx = i; break; }
+            if (item_key(g_files[i]) == r->path) { idx = i; break; }
         delete r;
         if (idx >= 0) {
             update_est_column();                    // 重刷整列（新值可能已到）
@@ -3776,7 +3819,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     && g_imglist && thumb_px_size() == r->sz) {
                     int idx = -1;
                     for (size_t i = 0; i < g_files.size(); ++i)
-                        if (g_files[i].path == r->path) { idx = (int)i; break; }
+                        if (item_key(g_files[i]) == r->path) { idx = (int)i; break; }
                     if (idx >= 0 && idx < (int)g_files.size()
                         && idx < ListView_GetItemCount(g_list)) {
                         ImageList_Replace(g_imglist, idx, hb, nullptr);
@@ -3788,6 +3831,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             delete r;
         }
+        return 0;
+    }
+    case WM_SP_PDF_PROBE: {
+        // 多页 PDF 后台逐页尺寸探测完成：回填行尺寸并刷新估算（行可能已被删除，需校验）
+        auto* pr = (PdfProbeRes*)lp;
+        if (pr->idx >= 0 && pr->idx < (int)g_files.size()
+            && g_files[pr->idx].path == pr->path && g_files[pr->idx].pdf_page == pr->page
+            && pr->w > 0 && pr->h > 0) {
+            g_files[pr->idx].w = pr->w;
+            g_files[pr->idx].h = pr->h;
+            wchar_t buf[64];
+            swprintf(buf, 64, L"%d×%d", pr->w, pr->h);
+            ListView_SetItemText(g_list, pr->idx, 1, buf);
+            update_est_column();
+            int sel = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
+            if (sel == pr->idx) refresh_preview(); // 估算依赖 w/h，选中行同步刷新
+        }
+        delete pr;
         return 0;
     }
     case WM_DESTROY: {

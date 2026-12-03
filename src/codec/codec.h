@@ -19,8 +19,12 @@ struct Image {
 enum class Fmt { JPG, PNG, BMP, WEBP, PDF, ICO, TIFF, GIF, TGA };
 
 // 读取任意支持的格式（内部统一转 RGBA），失败返回 false
-// PDF：Windows.Data.Pdf 整页渲染第 1 页（全格式支持），失败回退内嵌 DCTDecode 提取
-bool load_image(const std::wstring& path, Image& out, std::string* err = nullptr);
+// PDF：Windows.Data.Pdf 整页渲染（全格式支持），失败回退内嵌 DCTDecode 提取（仅第 1 页）
+// pdf_page：1 基页号（>1 渲染对应页）；路径以 "#pN" 结尾时 N 覆盖此参数（UI 虚拟键用）
+bool load_image(const std::wstring& path, Image& out, std::string* err = nullptr, int pdf_page = 1);
+
+// PDF 总页数（Windows.Data.Pdf 解析；失败或非 PDF 返回 1）
+int pdf_page_count(const std::wstring& path);
 
 // 内存解码（RGBA，仅 stb 支持的格式）：用于资源内嵌小图
 bool load_image_from_memory(const uint8_t* data, size_t len, Image& out);
@@ -51,7 +55,7 @@ void flip_image(const Image& src, Image& dst, bool horizontal);  // 水平/垂�
 enum class VAnchor { Center, Top, Split25 };
 Image fit_center_crop(const Image& src, int tw, int th, VAnchor va = VAnchor::Center);
 
-// 获取图像尺寸（不解码像素，仅读头）
-bool probe_image(const std::wstring& path, int& w, int& h);
+// 获取图像尺寸（不解码像素，仅读头；PDF 为渲染对应页后读 PNG 头）
+bool probe_image(const std::wstring& path, int& w, int& h, int pdf_page = 1);
 
 } // namespace sp

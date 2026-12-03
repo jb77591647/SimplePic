@@ -25,7 +25,9 @@ enum ModuleId {
 };
 
 // 单文件处理入口（管线调用）；复用 pipeline.h 的 ItemResult，避免双类型转换
-ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& out_dir);
+// pdf_page：1 基页号。>1 时加载 PDF 对应页，输出文件名加 "_pN" 后缀（如 扫描件_p2.jpg）
+ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& out_dir,
+                  int pdf_page = 1);
 
 // ---- 多图转 PDF 合并 ----
 // 开始一次合并会话：ordered_paths 为 UI 列表顺序（决定 PDF 页序），dst 为合并输出路径。

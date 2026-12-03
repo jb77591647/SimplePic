@@ -75,7 +75,7 @@ void Pipeline::worker_loop() {
 ItemResult Pipeline::process_one(const FileItem& item) {
     ItemResult r;
     try {
-        r = sp::run_op(item.path, params_, out_dir_);
+        r = sp::run_op(item.path, params_, out_dir_, item.pdf_page);
     } catch (const std::exception& e) {
         r.ok = false;
         std::string es = e.what();

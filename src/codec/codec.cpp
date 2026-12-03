@@ -40,7 +40,7 @@ namespace sp {
 // 前置声明（probe_image 在下方使用）
 static std::wstring ext_lower(const std::wstring& p);
 static bool pdf_extract_dct(const std::vector<uint8_t>& buf, std::vector<uint8_t>& jpg);
-static bool pdf_render_page_png(const std::vector<uint8_t>& buf, std::vector<uint8_t>& png, HRESULT* hr_out);
+static bool pdf_render_page_png(const std::vector<uint8_t>& buf, std::vector<uint8_t>& png, HRESULT* hr_out, int page = 1);
 static bool wic_probe_memory(const uint8_t* data, size_t size, int& w, int& h);
 
 static std::string narrow(const std::wstring& w) {
@@ -94,17 +94,34 @@ bool write_file(const std::wstring& path, const std::vector<uint8_t>& data) {
     return ok;
 }
 
-bool probe_image(const std::wstring& path, int& w, int& h) {
+// 解析虚拟页键："file.pdf#p3" → 实路径 file.pdf、页号 3（1 基）。
+// UI 侧缓存/队列以「路径#pN」为键区分同 PDF 的不同页；普通路径不动
+static void split_pdf_key(std::wstring& path, int& page) {
+    page = 1;
+    size_t h = path.find_last_of(L'#');
+    if (h == std::wstring::npos || h + 2 >= path.size() || path[h + 1] != L'p') return;
+    for (size_t i = h + 2; i < path.size(); ++i)
+        if (!iswdigit(path[i])) return;
+    int v = _wtoi(path.c_str() + h + 2);
+    if (v < 1) return;
+    page = v;
+    path.resize(h);
+}
+
+bool probe_image(const std::wstring& path_in, int& w, int& h, int pdf_page) {
+    std::wstring path = path_in;
+    { int k = 1; split_pdf_key(path, k); if (k > 1) pdf_page = k; }
     std::vector<uint8_t> buf;
     if (!read_file(path, buf)) return false;
     std::wstring e = ext_lower(path);
     int comp = 0;
-    // PDF：优先系统 PDF 引擎整页渲染（全格式），失败再提取内嵌 JPEG 读头
+    // PDF：优先系统 PDF 引擎整页渲染（全格式），失败再提取内嵌 JPEG 读头（仅第 1 页）
     if (e == L"pdf") {
         std::vector<uint8_t> png;
-        if (pdf_render_page_png(buf, png, nullptr) &&
+        if (pdf_render_page_png(buf, png, nullptr, pdf_page) &&
             stbi_info_from_memory(png.data(), (int)png.size(), &w, &h, &comp))
             return true;
+        if (pdf_page > 1) return false;
         std::vector<uint8_t> jpg;
         if (!pdf_extract_dct(buf, jpg)) return false;
         buf = std::move(jpg);
@@ -189,6 +206,9 @@ struct PdfRenderCtx {
     std::vector<uint8_t> png;
     HRESULT hr = E_FAIL;
     bool ok = false;
+    int page = 1;        // 1 基页号
+    bool count_only = false; // true=只查页数不渲染
+    int count = 1;
 };
 
 // 等待 WinRT 异步完成：泵消息 + 轮询状态，返回失败 HRESULT（成功 S_OK）
@@ -253,7 +273,13 @@ static DWORD WINAPI pdf_render_thread(LPVOID p) {
         if (FAILED(hl)) { pdf_log("doc.load", hl); throw winrt::hresult_error(hl); }
         auto doc = load.GetResults();
         if (doc.PageCount() < 1) { pdf_log("pagecount", E_FAIL); throw winrt::hresult_error(E_FAIL); }
-        auto page = doc.GetPage(0);
+        if (c->count_only) {
+            c->count = (int)doc.PageCount();
+            c->ok = true;
+            c->hr = S_OK;
+        } else {
+        int pidx = std::max(0, std::min(c->page - 1, (int)doc.PageCount() - 1));
+        auto page = doc.GetPage(pidx);
         auto psz = page.Size(); // DIP（1/96 inch）
         float k = 1.f;
         float longEdge = std::max(psz.Width, psz.Height);
@@ -276,6 +302,7 @@ static DWORD WINAPI pdf_render_thread(LPVOID p) {
         dr.ReadBytes(winrt::array_view<uint8_t>(c->png.data(), c->png.data() + c->png.size()));
         c->ok = !c->png.empty();
         if (c->ok) c->hr = S_OK;
+        }
     } catch (winrt::hresult_error const& e) {
         c->hr = (HRESULT)e.code().value;
         c->ok = false;
@@ -288,10 +315,12 @@ static DWORD WINAPI pdf_render_thread(LPVOID p) {
     return 0;
 }
 
-static bool pdf_render_page_png(const std::vector<uint8_t>& buf, std::vector<uint8_t>& png, HRESULT* hr_out) {
+static bool pdf_render_page_png(const std::vector<uint8_t>& buf, std::vector<uint8_t>& png,
+                                HRESULT* hr_out, int page) {
     png.clear();
     PdfRenderCtx ctx;
     ctx.buf = &buf;
+    ctx.page = page;
     HANDLE th = CreateThread(nullptr, 0, pdf_render_thread, &ctx, 0, nullptr);
     if (!th) { if (hr_out) *hr_out = HRESULT_FROM_WIN32(GetLastError()); return false; }
     WaitForSingleObject(th, INFINITE);
@@ -299,6 +328,19 @@ static bool pdf_render_page_png(const std::vector<uint8_t>& buf, std::vector<uin
     if (hr_out) *hr_out = ctx.hr;
     if (ctx.ok) png.swap(ctx.png);
     return ctx.ok;
+}
+
+int pdf_page_count(const std::wstring& path) {
+    std::vector<uint8_t> buf;
+    if (!read_file(path, buf)) return 1;
+    PdfRenderCtx ctx;
+    ctx.buf = &buf;
+    ctx.count_only = true;
+    HANDLE th = CreateThread(nullptr, 0, pdf_render_thread, &ctx, 0, nullptr);
+    if (!th) return 1;
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return ctx.ok && ctx.count > 0 ? ctx.count : 1;
 }
 
 // WIC 解码：覆盖 stb 不支持的 TIFF/HEIC/HEIF/AVIF 等（依赖系统编解码器；
@@ -366,16 +408,18 @@ static bool wic_probe_memory(const uint8_t* data, size_t size, int& w, int& h) {
     return ok;
 }
 
-bool load_image(const std::wstring& path, Image& out, std::string* err) {
+bool load_image(const std::wstring& path_in, Image& out, std::string* err, int pdf_page) {
+    std::wstring path = path_in;
+    { int k = 1; split_pdf_key(path, k); if (k > 1) pdf_page = k; }
     std::vector<uint8_t> buf;
     if (!read_file(path, buf)) { if (err) *err = "open failed"; return false; }
     std::wstring e = ext_lower(path);
     // PDF：优先系统 PDF 引擎整页渲染（支持矢量/FlateDecode 等全部 PDF），
-    // 渲染结果为 PNG 直接解码；失败回退 DCTDecode 内嵌 JPEG 提取
+    // 渲染结果为 PNG 直接解码；失败回退 DCTDecode 内嵌 JPEG 提取（仅第 1 页）
     if (e == L"pdf") {
         std::vector<uint8_t> png;
         HRESULT phr = E_FAIL;
-        if (pdf_render_page_png(buf, png, &phr)) {
+        if (pdf_render_page_png(buf, png, &phr, pdf_page)) {
             int w2 = 0, h2 = 0, c2 = 0;
             uint8_t* d2 = stbi_load_from_memory(png.data(), (int)png.size(), &w2, &h2, &c2, 4);
             if (d2) {
@@ -384,6 +428,12 @@ bool load_image(const std::wstring& path, Image& out, std::string* err) {
                 stbi_image_free(d2);
                 return true;
             }
+        }
+        if (pdf_page > 1) {
+            char m[96];
+            sprintf_s(m, sizeof(m), "pdf: page %d render failed (hr=0x%08lX)", pdf_page, (unsigned long)phr);
+            if (err) *err = m;
+            return false;
         }
         std::vector<uint8_t> jpg;
         if (!pdf_extract_dct(buf, jpg)) {

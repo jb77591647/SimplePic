@@ -34,11 +34,6 @@ static bool is_jpeg(const std::wstring& p) {
     return e == L"jpg" || e == L"jpeg";
 }
 
-static std::wstring out_name(const std::wstring& src, const std::wstring& ext) {
-    std::filesystem::path p(src);
-    return p.stem().wstring() + ext;
-}
-
 // ---------------- 压缩到目标体积 ----------------
 
 void smart_compress_plan(int q, double& k, int& eff_q) {
@@ -484,10 +479,19 @@ static bool write_ico(const std::wstring& path, const Image& src, const int* siz
 
 // ---------------- 单文件处理入口 ----------------
 
-ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& out_dir) {
+ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& out_dir,
+                  int pdf_page) {
     ItemResult r;
     std::filesystem::path fs_src(src);
     std::filesystem::path fs_out(out_dir);
+
+    // 输出命名基准：多页 PDF 第 N 页（pdf_page>1）→ 文件名插 "_pN"（如 扫描件_p2.jpg）；
+    // 读文件一律仍用真实路径 fs_src / src
+    auto out_stem = [&]() -> std::wstring {
+        if (pdf_page > 1)
+            return fs_src.stem().wstring() + L"_p" + std::to_wstring(pdf_page);
+        return fs_src.stem().wstring();
+    };
 
     auto finish = [&](ItemResult res, Fmt fmt_used, const Image* saved_img) -> ItemResult {
         (void)fmt_used; (void)saved_img;
@@ -500,7 +504,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
 
     Image img;
     std::string err;
-    if (!load_image(src, img, &err)) {
+    if (!load_image(src, img, &err, pdf_page)) {
         r.error = L"解码失败: " + std::wstring(err.begin(), err.end());
         return r;
     }
@@ -532,7 +536,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         // 证件照两段式裁剪：溢出部分顶部保 25%、底部裁 75%
         // （居中裁会削头顶留白；纯顶对齐则无法压掉过量留白、贴近头位规范）
         Image out = fit_center_crop(img, tw, th, VAnchor::Split25);
-        std::wstring dst = (fs_out / out_name(src, L".jpg")).wstring();
+        std::wstring dst = (fs_out / (out_stem() + L".jpg")).wstring();
         auto data = encode_jpg(out, 95);
         // 证件照写 DPI 300
         data = jpeg_set_dpi(data, 300);
@@ -594,7 +598,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         }
         // 非jpeg 源压缩后统一输出 .jpg
         std::wstring dst = (fs_out / (is_jpeg(src) ? fs_src.filename().wstring()
-                                                   : out_name(src, L".jpg"))).wstring();
+                                                   : (out_stem() + L".jpg"))).wstring();
         write_file(std::filesystem::path(dst), data);
         r.ok = (long long)data.size() <= target;
         if (!r.ok && r.error.empty()) r.error = L"已输出最接近目标的版本";
@@ -619,7 +623,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         auto data = encode_jpg(*work, eq);
         if (strip) data = jpeg_strip(data, true);
         std::wstring dst = (fs_out / (is_jpeg(src) ? fs_src.filename().wstring()
-                                                   : out_name(src, L".jpg"))).wstring();
+                                                   : (out_stem() + L".jpg"))).wstring();
         write_file(std::filesystem::path(dst), data);
         r.ok = true; r.out_path = dst;
         return finish(std::move(r), Fmt::JPG, nullptr);
@@ -636,7 +640,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         blend_watermark(img, mask, mw, mh, wc.r, wc.g, wc.b, p.wm_alpha, p.wm_layout, p.wm_spacing);
         bool png = ext_lower(src) == L"png";
         std::wstring ext = png ? L".png" : L".jpg";
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + ext)).wstring();
+        std::wstring dst = (fs_out / (out_stem() + ext)).wstring();
         if (png) {
             save_image(dst, img, Fmt::PNG, 0);
         } else {
@@ -661,7 +665,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         blend_image_watermark(img, wmim, p.wm_img_alpha, p.wm_img_layout, p.wm_img_spacing, p.wm_img_scale, p.wm_img_angle);
         bool png = ext_lower(src) == L"png";
         std::wstring ext = png ? L".png" : L".jpg";
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + ext)).wstring();
+        std::wstring dst = (fs_out / (out_stem() + ext)).wstring();
         if (png) {
             save_image(dst, img, Fmt::PNG, 0);
         } else {
@@ -733,7 +737,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
                 out = img; // 参数异常：原图直出
         }
         std::wstring ext = p.out_fmt == 1 ? L".png" : L".jpg";
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + ext)).wstring();
+        std::wstring dst = (fs_out / (out_stem() + ext)).wstring();
         save_image(dst, out, p.out_fmt == 1 ? Fmt::PNG : Fmt::JPG, p.jpg_q);
         r.ok = true; r.out_path = dst;
         return finish(std::move(r), Fmt::JPG, &out);
@@ -756,7 +760,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
                     return r; // 分片未落盘，不 finish()（避免对不存在的单文件取 size）
                 }
             }
-            std::wstring dst = (fs_out / (fs_src.stem().wstring() + L".pdf")).wstring();
+            std::wstring dst = (fs_out / (out_stem() + L".pdf")).wstring();
             if (!write_pdf(dst, jpg, img.w, img.h)) { r.error = L"PDF 写入失败"; return r; }
             r.ok = true; r.out_path = dst;
             return finish(std::move(r), Fmt::PDF, &img);
@@ -770,7 +774,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         case 6: fmt = Fmt::WEBP; ext = L".webp"; break;
         default: fmt = Fmt::JPG; ext = L".jpg"; break;
         }
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + ext)).wstring();
+        std::wstring dst = (fs_out / (out_stem() + ext)).wstring();
         save_image(dst, img, fmt, p.jpg_q);
         r.ok = true; r.out_path = dst;
         return finish(std::move(r), fmt, &img);
@@ -792,7 +796,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         else known = false;
         if (!known) { r.error = L"该格式不支持原格式旋转输出（仅支持 JPG/PNG/BMP/TIFF/GIF/WebP）"; return r; }
         // 保留原扩展名（.jpeg/.tif 等写法原样延续）
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + fs_src.extension().wstring())).wstring();
+        std::wstring dst = (fs_out / (out_stem() + fs_src.extension().wstring())).wstring();
         save_image(dst, img, fmt, p.jpg_q);
         r.ok = true; r.out_path = dst;
         return finish(std::move(r), fmt, &img);
@@ -803,7 +807,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
         flip_image(img, out, p.flip == 1);
         if (p.rotate_deg) rotate_image(out, out, p.rotate_deg);
         std::wstring ext = p.out_fmt == 1 ? L".png" : (ext_lower(src) == L"png" ? L".png" : L".jpg");
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + ext)).wstring();
+        std::wstring dst = (fs_out / (out_stem() + ext)).wstring();
         save_image(dst, out, ext == L".png" ? Fmt::PNG : Fmt::JPG, p.jpg_q);
         r.ok = true; r.out_path = dst;
         return finish(std::move(r), Fmt::JPG, &out);
@@ -825,7 +829,7 @@ ItemResult run_op(const std::wstring& src, const Params& p, const std::wstring& 
 
     case MOD_ICON_EXPORT: {
         static const int sizes[] = {16, 32, 48, 64, 128, 256};
-        std::wstring dst = (fs_out / (fs_src.stem().wstring() + L".ico")).wstring();
+        std::wstring dst = (fs_out / (out_stem() + L".ico")).wstring();
         if (!write_ico(dst, img, sizes, 6)) { r.error = L"ICO 写入失败"; return r; }
         r.ok = true; r.out_path = dst;
         return finish(std::move(r), Fmt::ICO, nullptr);
